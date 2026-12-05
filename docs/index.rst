@@ -21,7 +21,15 @@ method calls.
 
 .. testsetup:: *
 
-   from cachetools import cached, cachedmethod, LRUCache, TLRUCache, TTLCache
+   from cachetools import (
+       cached,
+       cachedmethod,
+       LRUCache,
+       TLRUCache,
+       TTLCache,
+       RevocationScope,
+       RevokedDecision,
+   )
 
    from unittest import mock
    urllib = mock.MagicMock()
@@ -299,7 +307,7 @@ often called with the same arguments:
    >>> fib(42)
    267914296
 
-.. decorator:: cached(cache, key=cachetools.keys.hashkey, lock=None, condition=None, info=False)
+.. decorator:: cached(cache, key=cachetools.keys.hashkey, lock=None, condition=None, info=False, revocations=None)
 
    Decorator to wrap a function with a memoizing callable that saves
    results in a cache.
@@ -414,6 +422,15 @@ often called with the same arguments:
 
       >>> get_pep.cache_info()
       CacheInfo(hits=3, misses=8, maxsize=32, currsize=8)
+
+   If `revocations` is not :const:`None`, it must specify a
+   :class:`RevocationScope` instance.  Decisions are then cached per
+   *subject*, where the subject is the first positional argument of
+   the wrapped function and must be a non-empty string.  Each function
+   keeps its own fixed `dict`, :class:`LRUCache` or :class:`TTLCache`
+   for every subject, and only calls with the same subject share
+   results according to the original cache key.  See
+   `Revoking cached decisions`_ below for the full semantics.
 
    The original underlying function is accessible through the
    :attr:`__wrapped__` attribute.  This can be used for introspection
@@ -531,7 +548,7 @@ often called with the same arguments:
       >>> foo(a=1)
 
 
-.. decorator:: cachedmethod(cache, key=cachetools.keys.methodkey, lock=None, condition=None)
+.. decorator:: cachedmethod(cache, key=cachetools.keys.methodkey, lock=None, condition=None, revocations=None)
 
    Decorator to wrap a class or instance method with a memoizing
    callable that saves results in a (possibly shared) cache.
@@ -558,6 +575,14 @@ often called with the same arguments:
    You may provide a different `key` function,
    e.g. :func:`cachetools.keys.hashkey`, if you need :const:`self` to
    be part of the cache key.
+
+   If `revocations` is not :const:`None`, it must specify a
+   :class:`RevocationScope`.  The subject is then the first positional
+   argument after :const:`self` (or :const:`cls`) and must be a
+   non-empty string.  Each method instance keeps its own fixed
+   `dict`, :class:`LRUCache` or :class:`TTLCache` per subject, and
+   different instances never share these caches.  See
+   `Revoking cached decisions`_ below for the full semantics.
 
    One advantage of :func:`cachedmethod` over the :func:`cached`
    function decorator is that cache properties such as `maxsize` can
@@ -639,6 +664,122 @@ often called with the same arguments:
    Support for `cache(self)` returning :const:`None` to suppress any
    caching has been deprecated.  `cache(self)` should always return a
    valid cache object.
+
+
+Revoking cached decisions
+=========================
+
+.. module:: cachetools
+
+When a cached result represents a decision that may later become
+invalid -- for example an authorization decision whose underlying
+permissions change -- a :class:`RevocationScope` can be shared between
+the affected :func:`cached` functions and :func:`cachedmethod`
+instances by passing it as their `revocations` parameter:
+
+.. autoclass:: RevocationScope
+   :members: invalidate
+
+.. autoclass:: RevokedDecision
+
+The scope groups any number of decorated functions and method
+instances.  The *subject* of a decision is the first positional
+argument of the wrapped callable -- for methods, the first argument
+after :const:`self` -- and must be a non-empty string.  Every
+decorated function, and every decorated method instance, owns a
+separate fixed cache of the same type as the configured one -- a
+plain :class:`dict`, an :class:`LRUCache` or a :class:`TTLCache` --
+for each subject.  Results are shared only between calls with the
+same subject and the same original cache key, and unre-voked entries
+still follow the cache's normal LRU or TTL eviction rules.
+
+.. doctest::
+   :pyversion: >= 3
+
+   >>> scope = RevocationScope()
+
+   >>> @cached(LRUCache(maxsize=128), revocations=scope)
+   ... def is_allowed(subject, action):
+   ...     print("evaluating", (subject, action))
+   ...     return action == "read"
+
+   >>> class Guardian:
+   ...     def __init__(self):
+   ...         self.cache = LRUCache(maxsize=128)
+   ...
+   ...     @cachedmethod(lambda self: self.cache, revocations=scope)
+   ...     def is_allowed(self, subject, action):
+   ...         print("evaluating method", (subject, action))
+   ...         return action == "read"
+
+   >>> guardian = Guardian()
+   >>> is_allowed("alice", "read")
+   evaluating ('alice', 'read')
+   True
+   >>> is_allowed("alice", "read")
+   True
+   >>> guardian.is_allowed("alice", "read")
+   evaluating method ('alice', 'read')
+   True
+
+After the rules for a subject change, calling
+:meth:`RevocationScope.invalidate` revokes all of its decisions in
+every function and method instance attached to the scope.  It returns
+:const:`None`; decisions for other subjects and for other scopes are
+left untouched:
+
+.. doctest::
+   :pyversion: >= 3
+
+   >>> scope.invalidate("alice")
+   >>> is_allowed("alice", "read")
+   evaluating ('alice', 'read')
+   True
+   >>> guardian.is_allowed("alice", "read")
+   evaluating method ('alice', 'read')
+   True
+   >>> is_allowed("bob", "read")
+   evaluating ('bob', 'read')
+   True
+
+Invalidation is linearized with decision delivery.  A decision
+delivered after an invalidation for its subject is always computed by
+a callback that started after that invalidation.  If a callback
+started before the invalidation only finishes afterwards, its result
+is neither cached nor returned to its caller; the call raises
+:class:`RevokedDecision` instead, and may simply be retried:
+
+.. testcode::
+
+   scope = RevocationScope()
+
+   @cached(LRUCache(maxsize=128), revocations=scope)
+   def decide(subject):
+       return True
+
+   try:
+       decide("alice")  # while another thread holds an older decision
+   except RevokedDecision:
+       decide("alice")  # recompute after the rule change
+
+Invalidation never waits for a running callback: even while an old
+callback is still in progress, invalidations, fresh queries for the
+same subject and key, and queries for other subjects all complete.
+When a `condition` is supplied, at most one decision callback per
+subject and key runs at a time within a single generation, i.e.
+between two invalidations; waiters are woken by the next
+invalidation and likewise receive :class:`RevokedDecision`.  A
+callback that raises without having been revoked does not cache
+anything, so the same decision can be queried again.
+
+Calling :func:`cache_clear` on a decorated function, or on a method
+instance via ``Cls.method.cache_clear(obj)``, revokes every decision
+cached by that function or method instance, across all subjects.
+Passing :const:`None` (or omitting) `revocations` leaves all of this
+disabled and preserves the standard memoizing behavior.
+
+A wrong `revocations` type, an unsupported cache type, or a subject
+that is not a non-empty string raises :class:`ValueError`.
 
 
 *****************************************************************

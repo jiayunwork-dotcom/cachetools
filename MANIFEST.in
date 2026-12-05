@@ -8,4 +8,6 @@ exclude .readthedocs.yaml
 recursive-include docs *
 prune docs/_build
 
+recursive-include examples *.py
+
 recursive-include tests *.py

@@ -1,3 +1,14 @@
+v6.3.0 (unreleased)
+===================
+
+- Add ``RevocationScope`` and ``RevokedDecision``, and an optional
+  ``revocations`` parameter to ``cached`` and ``cachedmethod`` for
+  revoking per-subject cached decisions, e.g. authorization decisions,
+  across all functions and method instances attached to the same scope.
+
+- Add unit tests and usage example.
+
+
 v6.2.2 (2025-11-13)
 ===================
 

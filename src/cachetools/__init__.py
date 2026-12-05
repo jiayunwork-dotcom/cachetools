@@ -8,11 +8,13 @@ __all__ = (
     "RRCache",
     "TLRUCache",
     "TTLCache",
+    "RevocationScope",
+    "RevokedDecision",
     "cached",
     "cachedmethod",
 )
 
-__version__ = "6.2.2"
+__version__ = "6.3.0.dev0"
 
 import collections
 import collections.abc
@@ -663,7 +665,14 @@ _CacheInfo = collections.namedtuple(
 )
 
 
-def cached(cache, key=keys.hashkey, lock=None, condition=None, info=False):
+def cached(
+    cache,
+    key=keys.hashkey,
+    lock=None,
+    condition=None,
+    info=False,
+    revocations=None,
+):
     """Decorator to wrap a function with a memoizing callable that saves
     results in a cache.
 
@@ -680,6 +689,24 @@ def cached(cache, key=keys.hashkey, lock=None, condition=None, info=False):
         )
         info = condition
         condition = None
+
+    if revocations is not None:
+        from ._revocations import (
+            _CacheTemplate,
+            _check_scope,
+            _function_wrapper,
+        )
+
+        _check_scope(revocations)
+        # validate the cache type eagerly, before any function is wrapped
+        _CacheTemplate(cache)
+
+        def decorator(func):
+            return _function_wrapper(
+                func, cache, key, lock, condition, revocations, info
+            )
+
+        return decorator
 
     def decorator(func):
         if info:
@@ -705,14 +732,35 @@ def cached(cache, key=keys.hashkey, lock=None, condition=None, info=False):
     return decorator
 
 
-def cachedmethod(cache, key=keys.methodkey, lock=None, condition=None):
+def cachedmethod(
+    cache,
+    key=keys.methodkey,
+    lock=None,
+    condition=None,
+    revocations=None,
+):
     """Decorator to wrap a class or instance method with a memoizing
     callable that saves results in a cache.
 
     """
+    if revocations is not None:
+        from ._revocations import _check_scope, _method_wrapper
+
+        _check_scope(revocations)
+
+        def decorator(method):
+            return _method_wrapper(
+                method, cache, key, lock, condition, revocations
+            )
+
+        return decorator
+
     from ._cachedmethod import _wrapper
 
     def decorator(method):
         return _wrapper(method, cache, key, lock, condition)
 
     return decorator
+
+
+from ._revocations import RevocationScope, RevokedDecision  # noqa: E402
