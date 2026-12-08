@@ -2,6 +2,25 @@
 
 import functools
 
+from . import RRCache
+
+
+def _reraise(cache, value):
+    """Check whether a `ValueError` from `cache[key] = value` should be
+    re-raised instead of being treated as a "value too large" error.
+
+    With `RRCache`, a `ValueError` may also originate from the
+    `choice` function failing to select an item for eviction, which
+    must be propagated to the caller.  Since `RRCache` raises "value
+    too large" before `choice` is called, the two cases can be told
+    apart by comparing the value's size against `maxsize`.
+
+    """
+    return (
+        isinstance(cache, RRCache)
+        and cache.getsizeof(value) <= cache.maxsize
+    )
+
 
 def _condition_info(func, cache, key, lock, cond, info):
     hits = misses = 0
@@ -25,7 +44,8 @@ def _condition_info(func, cache, key, lock, cond, info):
                 try:
                     cache[k] = v
                 except ValueError:
-                    pass  # value too large
+                    if _reraise(cache, v):
+                        raise
                 return v
         finally:
             with lock:
@@ -68,6 +88,8 @@ def _locked_info(func, cache, key, lock, info):
                 # func(), prefer the cached value.
                 return cache.setdefault(k, v)
             except ValueError:
+                if _reraise(cache, v):
+                    raise
                 return v  # value too large
 
     def cache_clear():
@@ -101,7 +123,8 @@ def _unlocked_info(func, cache, key, info):
         try:
             cache[k] = v
         except ValueError:
-            pass  # value too large
+            if _reraise(cache, v):
+                raise
         return v
 
     def cache_clear():
@@ -149,7 +172,8 @@ def _condition(func, cache, key, lock, cond):
                 try:
                     cache[k] = v
                 except ValueError:
-                    pass  # value too large
+                    if _reraise(cache, v):
+                        raise
                 return v
         finally:
             with lock:
@@ -178,6 +202,8 @@ def _locked(func, cache, key, lock):
                 # possible race condition: see above
                 return cache.setdefault(k, v)
             except ValueError:
+                if _reraise(cache, v):
+                    raise
                 return v  # value too large
 
     def cache_clear():
@@ -199,7 +225,8 @@ def _unlocked(func, cache, key):
         try:
             cache[k] = v
         except ValueError:
-            pass  # value too large
+            if _reraise(cache, v):
+                raise
         return v
 
     wrapper.cache_clear = lambda: cache.clear()

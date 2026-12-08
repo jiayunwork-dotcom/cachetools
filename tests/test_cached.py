@@ -1,3 +1,5 @@
+import threading
+import time
 import unittest
 import warnings
 
@@ -395,6 +397,119 @@ class DictWrapperTest(unittest.TestCase, DecoratorTestMixin):
         wrapper.cache_clear()
         self.assertEqual(len(cache), 0)
         self.assertEqual(wrapper.cache_info(), (0, 0, None, 0))
+
+
+class RRCacheWrapperTest(unittest.TestCase):
+    """With an RRCache, `cached` propagates `choice` errors."""
+
+    def cache_and_error(self):
+        error = ValueError("choice failed")
+
+        def choice(keys):
+            raise error
+
+        cache = cachetools.RRCache(maxsize=1, choice=choice)
+        cache["cached"] = "cached"
+        return cache, error
+
+    def check_error(self, wrapper, cache, error):
+        with self.assertRaises(ValueError) as cm:
+            wrapper(0)
+        self.assertIs(cm.exception, error)
+        # the failed write left the cache unchanged
+        self.assertEqual(dict(cache), {"cached": "cached"})
+
+    def test_choice_error(self):
+        cache, error = self.cache_and_error()
+        wrapper = cachetools.cached(cache)(lambda n: n)
+        self.check_error(wrapper, cache, error)
+
+    def test_choice_error_info(self):
+        cache, error = self.cache_and_error()
+        wrapper = cachetools.cached(cache, info=True)(lambda n: n)
+        self.check_error(wrapper, cache, error)
+
+    def test_choice_error_lock(self):
+        cache, error = self.cache_and_error()
+        lock = threading.Lock()
+        wrapper = cachetools.cached(cache, lock=lock)(lambda n: n)
+        self.check_error(wrapper, cache, error)
+
+    def test_choice_error_lock_info(self):
+        cache, error = self.cache_and_error()
+        lock = threading.Lock()
+        wrapper = cachetools.cached(cache, lock=lock, info=True)(lambda n: n)
+        self.check_error(wrapper, cache, error)
+
+    def test_choice_error_condition(self):
+        cache, error = self.cache_and_error()
+        cond = threading.Condition()
+        wrapper = cachetools.cached(cache, condition=cond)(lambda n: n)
+        self.check_error(wrapper, cache, error)
+
+    def test_choice_error_condition_info(self):
+        cache, error = self.cache_and_error()
+        cond = threading.Condition()
+        wrapper = cachetools.cached(cache, condition=cond, info=True)(
+            lambda n: n
+        )
+        self.check_error(wrapper, cache, error)
+
+    def test_choice_error_condition_wakes_waiters(self):
+        cache, error = self.cache_and_error()
+        cond = threading.Condition()
+        entered = threading.Event()
+        proceed = threading.Event()
+        calls = []
+
+        def func(n):
+            calls.append(n)
+            if len(calls) == 1:
+                entered.set()
+                self.assertTrue(proceed.wait(5))
+            return n
+
+        wrapper = cachetools.cached(cache, condition=cond)(func)
+        errors = []
+
+        def call():
+            try:
+                wrapper(0)
+            except ValueError as e:
+                errors.append(e)
+
+        first = threading.Thread(target=call)
+        first.start()
+        self.assertTrue(entered.wait(5))
+        second = threading.Thread(target=call)
+        second.start()
+        time.sleep(0.1)  # let the second call block on the condition
+        proceed.set()
+        first.join(5)
+        second.join(5)
+
+        # both calls raised the very exception raised by choice, and
+        # the waiting call recomputed after the first one failed
+        self.assertEqual(len(errors), 2)
+        self.assertIs(errors[0], error)
+        self.assertIs(errors[1], error)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(dict(cache), {"cached": "cached"})
+
+    def test_value_too_large_not_cached(self):
+        # a value too large for the cache is still silently discarded
+        for kwargs in [
+            {},
+            {"lock": threading.Lock()},
+            {"condition": threading.Condition()},
+        ]:
+            with self.subTest(**kwargs):
+                cache = cachetools.RRCache(maxsize=1, getsizeof=lambda v: v)
+                wrapper = cachetools.cached(cache, **kwargs)(lambda n: n)
+                self.assertEqual(wrapper(2), 2)
+                self.assertEqual(len(cache), 0)
+                self.assertEqual(wrapper(1), 1)
+                self.assertEqual(len(cache), 1)
 
 
 class NoneWrapperTest(unittest.TestCase):

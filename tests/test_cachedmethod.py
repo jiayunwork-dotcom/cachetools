@@ -1,8 +1,10 @@
+import threading
+import time
 import unittest
 import warnings
 
 
-from cachetools import LRUCache, cachedmethod, keys
+from cachetools import LRUCache, RRCache, cachedmethod, keys
 
 
 class Cached:
@@ -394,6 +396,120 @@ class CachedMethodTest(unittest.TestCase):
         Conditioned.get.cache_clear(cached)
         self.assertEqual(len(cache), 0)
         self.assertEqual(cached.lock_count, 4)
+
+
+class RRCachedMethodTest(unittest.TestCase):
+    """With an RRCache, `cachedmethod` propagates `choice` errors."""
+
+    def make_cached(self, cache):
+        class Obj:
+            def __init__(self):
+                self.cache = cache
+                self.lock = threading.Lock()
+                self.cond = threading.Condition()
+                self.calls = 0
+
+            @cachedmethod(lambda self: self.cache)
+            def unlocked(self, value):
+                self.calls += 1
+                return value
+
+            @cachedmethod(lambda self: self.cache, lock=lambda self: self.lock)
+            def locked(self, value):
+                self.calls += 1
+                return value
+
+            @cachedmethod(
+                lambda self: self.cache,
+                condition=lambda self: self.cond,
+            )
+            def conditioned(self, value):
+                self.calls += 1
+                return value
+
+        return Obj()
+
+    def cache_and_error(self):
+        error = ValueError("choice failed")
+
+        def choice(keys):
+            raise error
+
+        cache = RRCache(maxsize=1, choice=choice)
+        cache["cached"] = "cached"
+        return cache, error
+
+    def test_choice_error(self):
+        cache, error = self.cache_and_error()
+        cached = self.make_cached(cache)
+        for method in (cached.unlocked, cached.locked, cached.conditioned):
+            with self.subTest(method=method):
+                with self.assertRaises(ValueError) as cm:
+                    method(0)
+                self.assertIs(cm.exception, error)
+        # the failed writes left the cache unchanged
+        self.assertEqual(dict(cache), {"cached": "cached"})
+
+    def test_choice_error_condition_wakes_waiters(self):
+        cache, error = self.cache_and_error()
+        cached = self.make_cached(cache)
+        entered = threading.Event()
+        proceed = threading.Event()
+        calls = []
+
+        class Obj:
+            cache_obj = cache
+            cond = threading.Condition()
+
+            @cachedmethod(
+                lambda self: self.cache_obj,
+                condition=lambda self: self.cond,
+            )
+            def get(self, value):
+                calls.append(value)
+                if len(calls) == 1:
+                    entered.set()
+                    proceed.wait(5)
+                return value
+
+        obj = Obj()
+        errors = []
+
+        def call():
+            try:
+                obj.get(0)
+            except ValueError as e:
+                errors.append(e)
+
+        first = threading.Thread(target=call)
+        first.start()
+        self.assertTrue(entered.wait(5))
+        second = threading.Thread(target=call)
+        second.start()
+        time.sleep(0.1)  # let the second call block on the condition
+        proceed.set()
+        first.join(5)
+        second.join(5)
+
+        # both calls raised the very exception raised by choice, and
+        # the waiting call recomputed after the first one failed
+        self.assertEqual(len(errors), 2)
+        self.assertIs(errors[0], error)
+        self.assertIs(errors[1], error)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(dict(cache), {"cached": "cached"})
+
+    def test_value_too_large_not_cached(self):
+        # a value too large for the cache is still silently discarded
+        cache = RRCache(maxsize=1, getsizeof=lambda v: v)
+        cached = self.make_cached(cache)
+        for method in (cached.unlocked, cached.locked, cached.conditioned):
+            with self.subTest(method=method):
+                self.assertEqual(method(2), 2)
+                self.assertEqual(len(cache), 0)
+                self.assertEqual(method(1), 1)
+                self.assertEqual(len(cache), 1)
+                cache.clear()
 
 
 class CachedClassMethodTest(unittest.TestCase):

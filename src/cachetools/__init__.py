@@ -304,8 +304,37 @@ class RRCache(Cache):
         """The `choice` function used by the cache."""
         return self.__choice
 
-    def __setitem__(self, key, value, cache_setitem=Cache.__setitem__):
-        cache_setitem(self, key, value)
+    def __setitem__(self, key, value):
+        maxsize = self.maxsize
+        size = self.getsizeof(value)
+        if size > maxsize:
+            raise ValueError("value too large")
+        # Select all items to be evicted before modifying the cache,
+        # so that `choice` is presented with, and itself observes, the
+        # cache contents as they were before this write.  If `choice`
+        # raises an exception, the cache is left unchanged.
+        sizes = self._Cache__size
+        data = self._Cache__data
+        evict = []
+        if key not in data or sizes[key] < size:
+            currsize = self.currsize
+            candidates = list(self.__keys)
+            while currsize + size > maxsize:
+                k = self.__choice(candidates)
+                candidates.remove(k)
+                evict.append(k)
+                currsize -= sizes[k]
+        # All selections succeeded: evict the selected items and store
+        # the new item.
+        for k in evict:
+            del self[k]
+        if key in data:
+            diffsize = size - sizes[key]
+        else:
+            diffsize = size
+        data[key] = value
+        sizes[key] = size
+        self._Cache__currsize += diffsize
         if key not in self.__index:
             self.__index[key] = len(self.__keys)
             self.__keys.append(key)

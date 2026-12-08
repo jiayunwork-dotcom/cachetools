@@ -6,6 +6,16 @@ v6.3.0 (unreleased)
   revoking per-subject cached decisions, e.g. authorization decisions,
   across all functions and method instances attached to the same scope.
 
+- Fix ``RRCache`` insertions to select all items to be discarded
+  before modifying the cache: if the ``choice`` function raises an
+  exception, the cache is now left unchanged, and while ``choice`` is
+  running it observes the cache contents as they were before the
+  insertion.
+
+- Fix ``cached`` and ``cachedmethod`` to propagate a ``ValueError``
+  raised by an ``RRCache`` ``choice`` function instead of silently
+  treating it as a "value too large" error.
+
 - Add unit tests and usage example.
 
 

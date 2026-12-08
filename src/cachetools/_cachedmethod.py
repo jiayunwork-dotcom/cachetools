@@ -3,6 +3,8 @@
 import functools
 import weakref
 
+from ._cached import _reraise
+
 
 def warn_cache_none():
     from warnings import warn
@@ -36,7 +38,8 @@ def _condition(method, cache, key, lock, cond):
                 try:
                     c[k] = v
                 except ValueError:
-                    pass  # value too large
+                    if _reraise(c, v):
+                        raise
                 return v
         finally:
             with lock(self):
@@ -71,6 +74,8 @@ def _locked(method, cache, key, lock):
             try:
                 return c.setdefault(k, v)
             except ValueError:
+                if _reraise(c, v):
+                    raise
                 return v  # value too large
 
     def cache_clear(self):
@@ -98,7 +103,8 @@ def _unlocked(method, cache, key):
         try:
             c[k] = v
         except ValueError:
-            pass  # value too large
+            if _reraise(c, v):
+                raise
         return v
 
     def cache_clear(self):

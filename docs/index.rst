@@ -25,6 +25,7 @@ method calls.
        cached,
        cachedmethod,
        LRUCache,
+       RRCache,
        TLRUCache,
        TTLCache,
        RevocationScope,
@@ -116,6 +117,54 @@ inserted into the cache.
    :func:`random.choice`.  The optional argument `choice` may specify
    an alternative function that returns an arbitrary element from a
    non-empty sequence.
+
+   When an insertion requires items to be discarded, `choice` is
+   called once for each item to be discarded.  On each call, it is
+   passed a sequence of the keys that were present in the cache before
+   the insertion and have not already been selected by the same
+   insertion.  While `choice` is running, the cache has not yet been
+   modified: reading items by key, ``len(cache)``, iteration and
+   :attr:`currsize` all reflect the cache contents as they were before
+   the insertion.  The `choice` function itself must not modify the
+   cache.
+
+   Only after all items have been selected successfully are they
+   discarded and the new item inserted.  If `choice` raises an
+   exception, the insertion is aborted, the cache is left unchanged,
+   and the exception is propagated to the caller.  This also applies
+   to insertions made by the :func:`cached` and :func:`cachedmethod`
+   decorators: a :exc:`ValueError` raised by `choice` is passed on to
+   the caller of the decorated function, while a value whose size
+   alone exceeds `maxsize` is still silently discarded without calling
+   `choice`.
+
+   .. doctest::
+      :pyversion: >= 3
+
+      >>> def pick(keys):
+      ...     print("candidates:", sorted(keys))
+      ...     return min(keys)
+
+      >>> cache = RRCache(maxsize=2, choice=pick)
+      >>> cache["a"] = 1
+      >>> cache["b"] = 2
+      >>> cache["c"] = 3
+      candidates: ['a', 'b']
+      >>> sorted(cache)
+      ['b', 'c']
+
+      >>> def refuse(keys):
+      ...     raise ValueError("no acceptable candidate")
+
+      >>> cache = RRCache(maxsize=2, choice=refuse)
+      >>> cache["a"] = 1
+      >>> cache["b"] = 2
+      >>> cache["c"] = 3
+      Traceback (most recent call last):
+      ...
+      ValueError: no acceptable candidate
+      >>> sorted(cache)
+      ['a', 'b']
 
 .. autoclass:: TTLCache(maxsize, ttl, timer=time.monotonic, getsizeof=None)
    :members: popitem, timer, ttl
